@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Ampiri" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/navy_deep</item>
+        <item name="android:navigationBarColor">@color/navy_deep</item>
+        <item name="android:windowBackground">@color/bg_light</item>
+    </style>
+</resources>

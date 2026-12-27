@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle outer ring -->
+    <path
+        android:strokeColor="#33FFD600"
+        android:strokeWidth="2.5"
+        android:fillColor="#00000000"
+        android:pathData="M54,25A29,29 0 1,1 53.99,25Z" />
+    <!-- Electric yellow lightning bolt -->
+    <path
+        android:fillColor="#FFD600"
+        android:pathData="M59,24L35,58h17l-4,26 25,-35H55l4,-25z" />
+    <!-- Plug prongs accent below bolt -->
+    <path
+        android:fillColor="#FFF59D"
+        android:pathData="M59,24L49,49h8l-3,17 15,-22H56l3,-20z" />
+</vector>
