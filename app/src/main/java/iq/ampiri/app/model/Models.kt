@@ -55,6 +55,28 @@ enum class FaultPriority(val code: String, val labelAr: String) {
     }
 }
 
+enum class UserRole(val code: String, val labelAr: String) {
+    OWNER("owner", "صاحب المولدة"),
+    SUBSCRIBER("subscriber", "مشترك");
+
+    companion object {
+        fun fromCode(code: String?): UserRole =
+            entries.firstOrNull { it.code == code } ?: OWNER
+    }
+}
+
+enum class NotificationType(val code: String, val labelAr: String) {
+    OUTAGE("outage", "انقطاع / إطفاء"),
+    MAINTENANCE("maintenance", "صيانة"),
+    PAYMENT_REMINDER("payment_reminder", "تذكير دفع"),
+    GENERAL("general", "إعلان عام");
+
+    companion object {
+        fun fromCode(code: String?): NotificationType =
+            entries.firstOrNull { it.code == code } ?: GENERAL
+    }
+}
+
 data class YearMonthKey(val year: Int, val month: Int) : Comparable<YearMonthKey> {
     fun storageKey(): String = String.format(Locale.US, "%04d-%02d", year, month)
 
@@ -113,9 +135,23 @@ data class AppSettings(
     val goldPricePerAmp: Long = 15_000L,
     val currencyLabel: String = "د.ع",
     val pinCode: String = "",
-    val setupCompleted: Boolean = false
+    val setupCompleted: Boolean = false,
+    val userRole: UserRole = UserRole.OWNER,
+    val supabaseUrl: String = "",
+    val supabaseAnonKey: String = "",
+    val authToken: String = "",
+    val authRefreshToken: String = "",
+    val authUserId: String = "",
+    val authEmail: String = "",
+    val generatorCloudId: String = "",
+    val joinCode: String = "AMP482",
+    val lastSyncAt: Long = 0L,
+    val linkedSubscriberId: Long? = null,
+    val linkedSubscriberCloudId: String = ""
 ) {
     val hasPin: Boolean get() = pinCode.length == 4
+    val isSupabaseConfigured: Boolean get() = supabaseUrl.startsWith("https://") && supabaseAnonKey.length > 20
+    val isSignedInCloud: Boolean get() = isSupabaseConfigured && authToken.isNotBlank() && authUserId.isNotBlank()
 
     fun priceFor(lineType: LineType): Long =
         when (lineType) {
@@ -181,6 +217,20 @@ data class FaultRecord(
     val status: FaultStatus = FaultStatus.OPEN,
     val reportedAt: Long = System.currentTimeMillis(),
     val resolvedAt: Long? = null,
+    val synced: Boolean = false
+)
+
+data class NotificationRecord(
+    val id: Long = 0L,
+    val cloudId: String = "",
+    val targetSubscriberId: Long? = null,
+    val targetSubscriberName: String = "",
+    val title: String,
+    val body: String = "",
+    val type: NotificationType = NotificationType.GENERAL,
+    val scheduledAt: Long? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val isRead: Boolean = false,
     val synced: Boolean = false
 )
 

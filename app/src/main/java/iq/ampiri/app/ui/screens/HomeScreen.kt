@@ -22,14 +22,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ElectricBolt
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,9 +74,12 @@ fun HomeScreen(
     recentPayments: List<PaymentRecord>,
     openFaults: List<FaultRecord>,
     unsyncedCount: Int,
+    isSyncing: Boolean = false,
     onPreviousMonth: () -> Unit,
     onNextMonth: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenNotifications: () -> Unit = {},
+    onSyncNow: () -> Unit = {},
     onLockApp: () -> Unit,
     onFilterSubscribers: (PaymentStatus?) -> Unit,
     onQuickRecordPayment: () -> Unit,
@@ -135,6 +141,13 @@ fun HomeScreen(
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onOpenNotifications) {
+                                Icon(
+                                    imageVector = Icons.Default.Notifications,
+                                    contentDescription = "إشعارات الإطفاء والصيانة",
+                                    tint = AmpiriColors.ElectricYellow
+                                )
+                            }
                             if (settings.hasPin) {
                                 IconButton(onClick = onLockApp) {
                                     Icon(
@@ -148,13 +161,13 @@ fun HomeScreen(
                                 Icon(
                                     imageVector = Icons.Default.Settings,
                                     contentDescription = "الإعدادات",
-                                    tint = AmpiriColors.ElectricYellow
+                                    tint = Color.White
                                 )
                             }
                         }
                     }
 
-                    // Month Selector + Offline pill
+                    // Month Selector + Interactive Cloud Sync pill
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -167,8 +180,9 @@ fun HomeScreen(
                             darkSurface = true
                         )
                         Surface(
-                            color = Color.White.copy(alpha = 0.09f),
-                            shape = RoundedCornerShape(50)
+                            color = if (settings.isSignedInCloud) AmpiriColors.ElectricYellow.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.09f),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.clickable(onClick = onSyncNow)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -176,13 +190,23 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.WifiOff,
+                                    imageVector = when {
+                                        isSyncing -> Icons.Default.Sync
+                                        settings.isSignedInCloud && unsyncedCount == 0 -> Icons.Default.CloudDone
+                                        settings.isSignedInCloud -> Icons.Default.Sync
+                                        else -> Icons.Default.WifiOff
+                                    },
                                     contentDescription = null,
                                     tint = AmpiriColors.ElectricYellow,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
-                                    text = if (unsyncedCount > 0) "محلي ($unsyncedCount)" else "محفوظ",
+                                    text = when {
+                                        isSyncing -> "يزامن..."
+                                        settings.isSignedInCloud && unsyncedCount == 0 -> "متزامن"
+                                        settings.isSignedInCloud -> "مزامنة ($unsyncedCount)"
+                                        else -> "محلي (${unsyncedCount})"
+                                    },
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelSmall
                                 )

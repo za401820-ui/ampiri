@@ -16,11 +16,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,30 +41,44 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import iq.ampiri.app.cloud.SupabaseClient
 import iq.ampiri.app.model.AppSettings
+import iq.ampiri.app.model.Formatters
+import iq.ampiri.app.model.UserRole
 import iq.ampiri.app.ui.components.BigYellowButton
 import iq.ampiri.app.ui.components.ConfirmDeleteDialog
 import iq.ampiri.app.ui.theme.AmpiriColors
+import iq.ampiri.app.util.ShareHelper
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsDialog(
     settings: AppSettings,
     unsyncedCount: Int,
+    isSyncing: Boolean,
     onSaveSettings: (AppSettings) -> Unit,
+    onSyncNow: () -> Unit,
+    onSwitchToSubscriberPreview: () -> Unit,
     onResetDemoData: () -> Unit,
     onClearAllData: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var genName by remember { mutableStateOf(settings.generatorName) }
     var ownerPhone by remember { mutableStateOf(settings.ownerPhone) }
     var stdPrice by remember { mutableStateOf(settings.standardPricePerAmp.toString()) }
@@ -66,6 +86,15 @@ fun SettingsDialog(
     var currency by remember { mutableStateOf(settings.currencyLabel) }
     var enablePin by remember { mutableStateOf(settings.hasPin) }
     var pinCode by remember { mutableStateOf(settings.pinCode) }
+
+    // Supabase Cloud fields
+    var supaUrl by remember { mutableStateOf(settings.supabaseUrl) }
+    var supaKey by remember { mutableStateOf(settings.supabaseAnonKey) }
+    var authEmail by remember { mutableStateOf(settings.authEmail) }
+    var authPassword by remember { mutableStateOf("") }
+    var cloudStatusMsg by remember { mutableStateOf<String?>(null) }
+    var cloudBusy by remember { mutableStateOf(false) }
+
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmResetDemo by remember { mutableStateOf(false) }
@@ -75,11 +104,7 @@ fun SettingsDialog(
             title = "مسح جميع البيانات",
             message = "سيتم حذف جميع المشتركين والدفعات والمصاريف والأعطال نهائياً من الجهاز. هل أنت متأكد؟",
             confirmText = "نعم، امسح الكل",
-            onConfirm = {
-                confirmClear = false
-                onClearAllData()
-                onDismiss()
-            },
+            onConfirm = { confirmClear = false; onClearAllData(); onDismiss() },
             onDismiss = { confirmClear = false }
         )
     }
@@ -89,11 +114,7 @@ fun SettingsDialog(
             title = "إعادة البيانات التجريبية",
             message = "سيتم استبدال البيانات الحالية ببيانات تجريبية لتجربة التطبيق.",
             confirmText = "استبدال",
-            onConfirm = {
-                confirmResetDemo = false
-                onResetDemoData()
-                onDismiss()
-            },
+            onConfirm = { confirmResetDemo = false; onResetDemoData(); onDismiss() },
             onDismiss = { confirmResetDemo = false }
         )
     }
@@ -106,7 +127,7 @@ fun SettingsDialog(
             color = Color.White,
             shape = RoundedCornerShape(24.dp),
             modifier = Modifier
-                .fillMaxWidth(0.94f)
+                .fillMaxWidth(0.95f)
                 .padding(vertical = 16.dp)
         ) {
             Column(
@@ -120,35 +141,242 @@ fun SettingsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("إعدادات أمبيري", style = MaterialTheme.typography.titleLarge, color = AmpiriColors.NavyDeep)
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
-                    }
+                    Text("إعدادات أمبيري والسيرفر", style = MaterialTheme.typography.titleLarge, color = AmpiriColors.NavyDeep)
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "إغلاق") }
                 }
 
-                // Offline status banner
+                // Join Code & Sync Status Banner
                 Surface(
                     color = AmpiriColors.NavyDeep,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(Icons.Default.WifiOff, contentDescription = null, tint = AmpiriColors.ElectricYellow)
-                        Column {
-                            Text("وضع العمل بدون إنترنت", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-                            Text(
-                                text = "محفوظ محلياً على الجهاز • $unsyncedCount سجل جاهز للمزامنة مستقبلاً",
-                                color = AmpiriColors.TextOnNavyMuted,
-                                style = MaterialTheme.typography.labelSmall
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(
+                                if (settings.isSignedInCloud) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = AmpiriColors.ElectricYellow
                             )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (settings.isSignedInCloud) "متصل بـ Supabase (${settings.authEmail})" else "يعمل محلياً بدون إنترنت",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = if (settings.lastSyncAt > 0L) {
+                                        "آخر مزامنة: ${Formatters.formatDateTime(settings.lastSyncAt)} • غير متزامن: $unsyncedCount"
+                                    } else {
+                                        "$unsyncedCount سجل محفوظ محلياً بانتظار المزامنة"
+                                    },
+                                    color = AmpiriColors.TextOnNavyMuted,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text("كود انضمام المشتركين", color = AmpiriColors.TextOnNavyMuted, style = MaterialTheme.typography.labelSmall)
+                                Text(settings.joinCode, color = AmpiriColors.ElectricYellow, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        ShareHelper.shareText(
+                                            context,
+                                            "انضم إلى مولدة *${settings.generatorName}* على تطبيق أمبيري ⚡\nكود المولدة: *${settings.joinCode}*",
+                                            "مشاركة كود المولدة"
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, AmpiriColors.ElectricYellow.copy(alpha = 0.6f))
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, tint = AmpiriColors.ElectricYellow, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("مشاركة", color = AmpiriColors.ElectricYellow)
+                                }
+                                Button(
+                                    onClick = onSyncNow,
+                                    enabled = !isSyncing,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AmpiriColors.ElectricYellow, contentColor = AmpiriColors.NavyDeep),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isSyncing) "..." else "مزامنة", fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 }
 
+                // Supabase Configuration Section
+                Text("سيرفر Supabase والمزامنة السحابية", style = MaterialTheme.typography.titleMedium, color = AmpiriColors.NavyDeep)
+                OutlinedTextField(
+                    value = supaUrl,
+                    onValueChange = { supaUrl = it; cloudStatusMsg = null },
+                    label = { Text("Project URL") },
+                    placeholder = { Text("https://xxxxx.supabase.co") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = supaKey,
+                    onValueChange = { supaKey = it; cloudStatusMsg = null },
+                    label = { Text("Anon / Public Key") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        enabled = !cloudBusy,
+                        onClick = {
+                            cloudBusy = true
+                            cloudStatusMsg = "جارٍ اختبار الاتصال..."
+                            scope.launch {
+                                val res = SupabaseClient.testConnection(supaUrl, supaKey)
+                                cloudStatusMsg = res.fold(
+                                    onSuccess = {
+                                        onSaveSettings(settings.copy(supabaseUrl = supaUrl.trim(), supabaseAnonKey = supaKey.trim()))
+                                        it
+                                    },
+                                    onFailure = { it.message ?: "فشل الاتصال" }
+                                )
+                                cloudBusy = false
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("اختبار الاتصال")
+                    }
+                }
+
+                if (!settings.isSignedInCloud) {
+                    OutlinedTextField(
+                        value = authEmail,
+                        onValueChange = { authEmail = it },
+                        label = { Text("البريد الإلكتروني (صاحب المولدة)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = authPassword,
+                        onValueChange = { authPassword = it },
+                        label = { Text("كلمة المرور") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            enabled = !cloudBusy,
+                            onClick = {
+                                cloudBusy = true
+                                scope.launch {
+                                    val res = SupabaseClient.signIn(supaUrl, supaKey, authEmail, authPassword)
+                                    res.fold(
+                                        onSuccess = { auth ->
+                                            onSaveSettings(
+                                                settings.copy(
+                                                    supabaseUrl = supaUrl.trim(),
+                                                    supabaseAnonKey = supaKey.trim(),
+                                                    authToken = auth.accessToken,
+                                                    authRefreshToken = auth.refreshToken,
+                                                    authUserId = auth.userId,
+                                                    authEmail = auth.email
+                                                )
+                                            )
+                                            cloudStatusMsg = "تم تسجيل الدخول بنجاح! اضغط مزامنة الآن"
+                                        },
+                                        onFailure = { cloudStatusMsg = it.message }
+                                    )
+                                    cloudBusy = false
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AmpiriColors.NavyDeep, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("دخول")
+                        }
+                        OutlinedButton(
+                            enabled = !cloudBusy,
+                            onClick = {
+                                cloudBusy = true
+                                scope.launch {
+                                    val res = SupabaseClient.signUp(
+                                        supaUrl, supaKey, authEmail, authPassword,
+                                        genName, ownerPhone, UserRole.OWNER
+                                    )
+                                    res.fold(
+                                        onSuccess = { auth ->
+                                            onSaveSettings(
+                                                settings.copy(
+                                                    supabaseUrl = supaUrl.trim(),
+                                                    supabaseAnonKey = supaKey.trim(),
+                                                    authToken = auth.accessToken,
+                                                    authRefreshToken = auth.refreshToken,
+                                                    authUserId = auth.userId,
+                                                    authEmail = auth.email
+                                                )
+                                            )
+                                            cloudStatusMsg = "تم إنشاء الحساب وتسجيل الدخول بنجاح!"
+                                        },
+                                        onFailure = { cloudStatusMsg = it.message }
+                                    )
+                                    cloudBusy = false
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("إنشاء حساب")
+                        }
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            onSaveSettings(
+                                settings.copy(authToken = "", authRefreshToken = "", authUserId = "", generatorCloudId = "")
+                            )
+                            cloudStatusMsg = "تم تسجيل الخروج من السيرفر (البيانات المحلية محفوظة)"
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("تسجيل الخروج من Supabase", color = AmpiriColors.StatusUnpaid)
+                    }
+                }
+
+                if (cloudStatusMsg != null) {
+                    Text(
+                        text = cloudStatusMsg!!,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AmpiriColors.NavyElevated,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                HorizontalDivider(color = AmpiriColors.DividerLight)
+
+                // Generator Info
                 OutlinedTextField(
                     value = genName,
                     onValueChange = { genName = it; errorMsg = null },
@@ -157,7 +385,6 @@ fun SettingsDialog(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
-
                 OutlinedTextField(
                     value = ownerPhone,
                     onValueChange = { ownerPhone = it.filter { c -> c.isDigit() || c == '+' } },
@@ -167,7 +394,6 @@ fun SettingsDialog(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
-
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = stdPrice,
@@ -188,7 +414,6 @@ fun SettingsDialog(
                         modifier = Modifier.weight(1f)
                     )
                 }
-
                 OutlinedTextField(
                     value = currency,
                     onValueChange = { currency = it },
@@ -211,18 +436,13 @@ fun SettingsDialog(
                     }
                     Switch(
                         checked = enablePin,
-                        onCheckedChange = {
-                            enablePin = it
-                            if (!it) pinCode = ""
-                            errorMsg = null
-                        },
+                        onCheckedChange = { enablePin = it; if (!it) pinCode = ""; errorMsg = null },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = AmpiriColors.NavyDeep,
                             checkedTrackColor = AmpiriColors.ElectricYellow
                         )
                     )
                 }
-
                 if (enablePin) {
                     OutlinedTextField(
                         value = pinCode,
@@ -256,6 +476,8 @@ fun SettingsDialog(
                                 goldPricePerAmp = goldPrice.toLongOrNull()?.coerceAtLeast(500L) ?: 15_000L,
                                 currencyLabel = currency.trim().ifEmpty { "د.ع" },
                                 pinCode = if (enablePin) pinCode else "",
+                                supabaseUrl = supaUrl.trim(),
+                                supabaseAnonKey = supaKey.trim(),
                                 setupCompleted = true
                             )
                         )
@@ -263,9 +485,19 @@ fun SettingsDialog(
                     }
                 )
 
+                // Role preview switcher
+                OutlinedButton(
+                    onClick = { onDismiss(); onSwitchToSubscriberPreview() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("معاينة واجهة المشترك", fontWeight = FontWeight.Bold)
+                }
+
                 HorizontalDivider(color = AmpiriColors.DividerLight)
 
-                Text("إدارة البيانات", style = MaterialTheme.typography.labelLarge, color = AmpiriColors.TextSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = { confirmResetDemo = true },
@@ -287,9 +519,9 @@ fun SettingsDialog(
                         Text("مسح الكل", color = AmpiriColors.StatusUnpaid, maxLines = 1)
                     }
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "أمبيري • الإصدار 1.0 (نسخة صاحب المولدة - عربي RTL)",
+                    text = "أمبيري • الإصدار 2.0 (صاحب المولدة + مشترك + Supabase Sync)",
                     style = MaterialTheme.typography.labelSmall,
                     color = AmpiriColors.TextMuted,
                     modifier = Modifier.align(Alignment.CenterHorizontally)

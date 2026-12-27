@@ -43,24 +43,29 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import iq.ampiri.app.cloud.SupabaseClient
 import iq.ampiri.app.data.AmpiriDatabase
 import iq.ampiri.app.model.ExpenseCategory
+import iq.ampiri.app.model.FaultRecord
 import iq.ampiri.app.model.FaultStatus
 import iq.ampiri.app.model.MonthStats
 import iq.ampiri.app.model.PaymentRecord
 import iq.ampiri.app.model.PaymentStatus
 import iq.ampiri.app.model.Subscriber
 import iq.ampiri.app.model.SubscriberMonthSummary
+import iq.ampiri.app.model.UserRole
 import iq.ampiri.app.model.YearMonthKey
 import iq.ampiri.app.ui.screens.AddExpenseDialog
 import iq.ampiri.app.ui.screens.AddFaultDialog
 import iq.ampiri.app.ui.screens.FaultsExpensesScreen
 import iq.ampiri.app.ui.screens.HomeScreen
 import iq.ampiri.app.ui.screens.LoginScreen
+import iq.ampiri.app.ui.screens.NotificationsManagerDialog
 import iq.ampiri.app.ui.screens.PaymentScreen
 import iq.ampiri.app.ui.screens.ReportsScreen
 import iq.ampiri.app.ui.screens.SettingsDialog
 import iq.ampiri.app.ui.screens.SubscriberEditorDialog
+import iq.ampiri.app.ui.screens.SubscriberHomeScreen
 import iq.ampiri.app.ui.screens.SubscribersScreen
 import iq.ampiri.app.ui.theme.AmpiriColors
 import iq.ampiri.app.ui.theme.AmpiriTheme
@@ -84,7 +89,6 @@ class MainActivity : ComponentActivity() {
         val db = AmpiriDatabase(applicationContext)
         setContent {
             AmpiriTheme {
-                // Force full Arabic RTL direction regardless of device locale
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     AmpiriApp(db = db)
                 }
@@ -100,10 +104,13 @@ private fun AmpiriApp(db: AmpiriDatabase) {
 
     var settings by remember { mutableStateOf(db.getSettings()) }
     var unlocked by remember { mutableStateOf(false) }
+    var activeRole by remember { mutableStateOf(UserRole.OWNER) }
+    var activeSubscriberId by remember { mutableStateOf<Long?>(null) }
+
     var currentRoute by remember { mutableStateOf(AmpiriRoute.HOME) }
     var selectedMonth by remember { mutableStateOf(YearMonthKey.current()) }
+    var isSyncing by remember { mutableStateOf(false) }
 
-    // Reactive trigger counter after any local SQLite write
     var refreshTick by remember { mutableIntStateOf(0) }
     fun refresh() { refreshTick++ }
 
@@ -118,7 +125,32 @@ private fun AmpiriApp(db: AmpiriDatabase) {
     val monthPayments = remember(refreshTick, selectedMonth) { db.getPaymentsForMonth(selectedMonth.storageKey()) }
     val monthExpenses = remember(refreshTick, selectedMonth) { db.getExpensesForMonth(selectedMonth.storageKey()) }
     val allFaults = remember(refreshTick) { db.getAllFaults() }
+    val allNotifications = remember(refreshTick) { db.getAllNotifications() }
     val unsyncedCount = remember(refreshTick) { db.getUnsyncedCount() }
+
+    fun triggerSyncNow() {
+        if (!settings.isSignedInCloud) {
+            notify("اربط حساب Supabase من الإعدادات لتفعيل المزامنة السحابية")
+            return
+        }
+        if (isSyncing) return
+        isSyncing = true
+        scope.launch {
+            val result = SupabaseClient.syncOwnerData(settings, db)
+            isSyncing = false
+            if (result.ok) {
+                val updated = settings.copy(
+                    generatorCloudId = result.generatorCloudId.ifBlank { settings.generatorCloudId },
+                    joinCode = result.joinCode.ifBlank { settings.joinCode },
+                    lastSyncAt = System.currentTimeMillis()
+                )
+                db.saveSettings(updated)
+                settings = updated
+                refresh()
+            }
+            notify(result.message)
+        }
+    }
 
     val summaries = remember(subscribers, monthPayments, settings) {
         val paidMap = monthPayments.groupBy { it.subscriberId }.mapValues { (_, list) -> list.sumOf { it.amountPaid } }
@@ -169,7 +201,6 @@ private fun AmpiriApp(db: AmpiriDatabase) {
         )
     }
 
-    // Navigation & Modal states
     var subscriberFilter by remember { mutableStateOf<PaymentStatus?>(null) }
     var preselectedPaySubId by remember { mutableStateOf<Long?>(null) }
     var faultsInitialTab by remember { mutableIntStateOf(0) }
@@ -179,6 +210,7 @@ private fun AmpiriApp(db: AmpiriDatabase) {
     var showFaultDialog by remember { mutableStateOf(false) }
     var showExpenseDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
 
     if (!unlocked) {
         LoginScreen(
@@ -188,19 +220,97 @@ private fun AmpiriApp(db: AmpiriDatabase) {
                     generatorName = name,
                     ownerPhone = phone,
                     pinCode = pin,
-                    setupCompleted = true
+                    setupCompleted = true,
+                    userRole = UserRole.OWNER
                 )
                 db.saveSettings(updated)
                 settings = updated
+                activeRole = UserRole.OWNER
                 unlocked = true
                 notify("أهلاً بك في أمبيري! بياناتك محفوظة محلياً")
             },
-            onUnlockSuccess = { unlocked = true }
+            onUnlockSuccess = {
+                activeRole = UserRole.OWNER
+                unlocked = true
+            },
+            onEnterSubscriberByPhone = { joinCode, phone ->
+                val found = db.findSubscriberByPhone(phone)
+                if (found != null && (joinCode.equals(settings.joinCode, ignoreCase = true) || joinCode.isBlank())) {
+                    activeSubscriberId = found.id
+                    activeRole = UserRole.SUBSCRIBER
+                    unlocked = true
+                    null
+                } else {
+                    "لم يتم العثور على هذا الرقم محلياً. جرّب المعاينة التجريبية أو تأكد من كود المولدة (${settings.joinCode})."
+                }
+            },
+            onDemoSubscriber = {
+                val demo = subscribers.firstOrNull()
+                if (demo != null) {
+                    activeSubscriberId = demo.id
+                    activeRole = UserRole.SUBSCRIBER
+                    unlocked = true
+                }
+            }
         )
         return
     }
 
-    // Modals
+    // Subscriber Portal View
+    if (activeRole == UserRole.SUBSCRIBER) {
+        val currentSub = subscribers.firstOrNull { it.id == activeSubscriberId } ?: subscribers.firstOrNull()
+        if (currentSub != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(AmpiriColors.NavyDark)
+                    .statusBarsPadding()
+            ) {
+                Scaffold(
+                    containerColor = AmpiriColors.BgCanvas,
+                    snackbarHost = { SnackbarHost(snackbarHostState) }
+                ) { innerPadding ->
+                    Box(modifier = Modifier.fillMaxSize().padding(bottom = innerPadding.calculateBottomPadding())) {
+                        SubscriberHomeScreen(
+                            settings = settings,
+                            subscriber = currentSub,
+                            payments = db.getPaymentsForSubscriber(currentSub.id),
+                            faults = db.getFaultsForSubscriber(currentSub.id),
+                            notifications = db.getNotificationsForSubscriber(currentSub.id),
+                            onReportFault = { title, desc, priority ->
+                                db.addFault(
+                                    FaultRecord(
+                                        subscriberId = currentSub.id,
+                                        subscriberName = currentSub.name,
+                                        subscriberPhone = currentSub.phone,
+                                        title = title,
+                                        description = desc,
+                                        priority = priority,
+                                        status = FaultStatus.OPEN
+                                    )
+                                )
+                                refresh()
+                                if (settings.isSignedInCloud) {
+                                    scope.launch {
+                                        SupabaseClient.reportFaultAsSubscriber(
+                                            settings, currentSub.name, currentSub.phone, title, desc, priority
+                                        )
+                                    }
+                                }
+                                notify("تم إرسال بلاغ العطل لصاحب المولدة بنجاح")
+                            },
+                            onSwitchToOwner = {
+                                activeRole = UserRole.OWNER
+                            }
+                        )
+                    }
+                }
+            }
+            return
+        }
+    }
+
+    // Owner Modals
     if (showSubscriberDialog) {
         SubscriberEditorDialog(
             settings = settings,
@@ -219,10 +329,7 @@ private fun AmpiriApp(db: AmpiriDatabase) {
                 refresh()
                 notify("تم حذف المشترك")
             },
-            onDismiss = {
-                showSubscriberDialog = false
-                editingSubscriber = null
-            }
+            onDismiss = { showSubscriberDialog = false; editingSubscriber = null }
         )
     }
 
@@ -253,15 +360,45 @@ private fun AmpiriApp(db: AmpiriDatabase) {
         )
     }
 
+    if (showNotificationsDialog) {
+        NotificationsManagerDialog(
+            settings = settings,
+            notifications = allNotifications,
+            subscribers = subscribers,
+            onSendNotification = { notification ->
+                db.addNotification(notification)
+                refresh()
+                notify("تم حفظ الإشعار وإضافته لقائمة المزامنة")
+            },
+            onDeleteNotification = { id ->
+                db.deleteNotification(id)
+                refresh()
+                notify("تم حذف الإشعار")
+            },
+            onDismiss = { showNotificationsDialog = false }
+        )
+    }
+
     if (showSettingsDialog) {
         SettingsDialog(
             settings = settings,
             unsyncedCount = unsyncedCount,
+            isSyncing = isSyncing,
             onSaveSettings = { updated ->
                 db.saveSettings(updated)
                 settings = updated
                 refresh()
                 notify("تم حفظ الإعدادات")
+            },
+            onSyncNow = { triggerSyncNow() },
+            onSwitchToSubscriberPreview = {
+                val firstSub = subscribers.firstOrNull()
+                if (firstSub != null) {
+                    activeSubscriberId = firstSub.id
+                    activeRole = UserRole.SUBSCRIBER
+                } else {
+                    notify("أضف مشتركاً أولاً لمعاينة واجهة المشترك")
+                }
             },
             onResetDemoData = {
                 db.resetToDemoData()
@@ -283,198 +420,180 @@ private fun AmpiriApp(db: AmpiriDatabase) {
             .background(AmpiriColors.NavyDark)
             .statusBarsPadding()
     ) {
-    Scaffold(
-        containerColor = AmpiriColors.BgCanvas,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar(
-                containerColor = AmpiriColors.NavyDeep,
-                contentColor = Color.White,
-                tonalElevation = 6.dp,
-                modifier = Modifier.navigationBarsPadding()
-            ) {
-                AmpiriRoute.entries.forEach { route ->
-                    val selected = currentRoute == route
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = {
-                            if (route != AmpiriRoute.PAYMENT) preselectedPaySubId = null
-                            currentRoute = route
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = route.icon,
-                                contentDescription = route.labelAr,
-                                modifier = Modifier.size(22.dp)
+        Scaffold(
+            containerColor = AmpiriColors.BgCanvas,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                NavigationBar(
+                    containerColor = AmpiriColors.NavyDeep,
+                    contentColor = Color.White,
+                    tonalElevation = 6.dp,
+                    modifier = Modifier.navigationBarsPadding()
+                ) {
+                    AmpiriRoute.entries.forEach { route ->
+                        val selected = currentRoute == route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = {
+                                if (route != AmpiriRoute.PAYMENT) preselectedPaySubId = null
+                                currentRoute = route
+                            },
+                            icon = {
+                                Icon(imageVector = route.icon, contentDescription = route.labelAr, modifier = Modifier.size(22.dp))
+                            },
+                            label = {
+                                Text(
+                                    text = route.labelAr,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AmpiriColors.NavyDeep,
+                                selectedTextColor = AmpiriColors.ElectricYellow,
+                                indicatorColor = AmpiriColors.ElectricYellow,
+                                unselectedIconColor = AmpiriColors.TextOnNavyMuted,
+                                unselectedTextColor = AmpiriColors.TextOnNavyMuted
                             )
-                        },
-                        label = {
-                            Text(
-                                text = route.labelAr,
-                                fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
-                                maxLines = 1
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AmpiriColors.NavyDeep,
-                            selectedTextColor = AmpiriColors.ElectricYellow,
-                            indicatorColor = AmpiriColors.ElectricYellow,
-                            unselectedIconColor = AmpiriColors.TextOnNavyMuted,
-                            unselectedTextColor = AmpiriColors.TextOnNavyMuted
                         )
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+            ) {
+                when (currentRoute) {
+                    AmpiriRoute.HOME -> HomeScreen(
+                        settings = settings,
+                        monthKey = selectedMonth,
+                        stats = stats,
+                        recentPayments = monthPayments,
+                        openFaults = allFaults.filter { it.status != FaultStatus.RESOLVED },
+                        unsyncedCount = unsyncedCount,
+                        isSyncing = isSyncing,
+                        onPreviousMonth = { selectedMonth = selectedMonth.previous() },
+                        onNextMonth = { selectedMonth = selectedMonth.next() },
+                        onOpenSettings = { showSettingsDialog = true },
+                        onOpenNotifications = { showNotificationsDialog = true },
+                        onSyncNow = { triggerSyncNow() },
+                        onLockApp = { unlocked = false },
+                        onFilterSubscribers = { status ->
+                            subscriberFilter = status
+                            currentRoute = AmpiriRoute.SUBSCRIBERS
+                        },
+                        onQuickRecordPayment = {
+                            preselectedPaySubId = null
+                            currentRoute = AmpiriRoute.PAYMENT
+                        },
+                        onQuickAddSubscriber = {
+                            editingSubscriber = null
+                            showSubscriberDialog = true
+                        },
+                        onQuickAddExpense = {
+                            faultsInitialTab = 1
+                            currentRoute = AmpiriRoute.FAULTS
+                            showExpenseDialog = true
+                        },
+                        onQuickAddFault = {
+                            faultsInitialTab = 0
+                            currentRoute = AmpiriRoute.FAULTS
+                            showFaultDialog = true
+                        },
+                        onOpenPaymentsTab = {
+                            preselectedPaySubId = null
+                            currentRoute = AmpiriRoute.PAYMENT
+                        },
+                        onOpenFaultsTab = {
+                            faultsInitialTab = 0
+                            currentRoute = AmpiriRoute.FAULTS
+                        }
+                    )
+
+                    AmpiriRoute.SUBSCRIBERS -> SubscribersScreen(
+                        settings = settings,
+                        monthKey = selectedMonth,
+                        summaries = summaries,
+                        monthPayments = monthPayments,
+                        selectedFilter = subscriberFilter,
+                        onFilterChange = { subscriberFilter = it },
+                        onAddSubscriberClick = { editingSubscriber = null; showSubscriberDialog = true },
+                        onEditSubscriber = { sub -> editingSubscriber = sub; showSubscriberDialog = true },
+                        onRecordPaymentFor = { sub ->
+                            preselectedPaySubId = sub.id
+                            currentRoute = AmpiriRoute.PAYMENT
+                        }
+                    )
+
+                    AmpiriRoute.PAYMENT -> PaymentScreen(
+                        settings = settings,
+                        monthKey = selectedMonth,
+                        summaries = summaries,
+                        monthPayments = monthPayments,
+                        preselectedSubscriberId = preselectedPaySubId,
+                        onPreviousMonth = { selectedMonth = selectedMonth.previous() },
+                        onNextMonth = { selectedMonth = selectedMonth.next() },
+                        onSavePayment = { subId, amountPaid, note ->
+                            val sub = subscribers.first { it.id == subId }
+                            val saved = db.addPayment(
+                                PaymentRecord(
+                                    subscriberId = sub.id,
+                                    subscriberName = sub.name,
+                                    subscriberPhone = sub.phone,
+                                    monthKey = selectedMonth.storageKey(),
+                                    amountPaid = amountPaid,
+                                    expectedAmountSnapshot = sub.expectedAmount(settings),
+                                    ampsSnapshot = sub.amps,
+                                    lineTypeSnapshot = sub.lineType,
+                                    unitPriceSnapshot = settings.priceFor(sub.lineType),
+                                    note = note
+                                )
+                            )
+                            refresh()
+                            notify("تم حفظ الدفعة وإصدار وصل ${saved.receiptNumber}")
+                            saved
+                        },
+                        onDeletePayment = { id ->
+                            db.deletePayment(id)
+                            refresh()
+                            notify("تم حذف الدفعة")
+                        },
+                        onAddSubscriberClick = { editingSubscriber = null; showSubscriberDialog = true }
+                    )
+
+                    AmpiriRoute.FAULTS -> FaultsExpensesScreen(
+                        settings = settings,
+                        monthKey = selectedMonth,
+                        faults = allFaults,
+                        expenses = monthExpenses,
+                        subscribers = subscribers,
+                        initialTab = faultsInitialTab,
+                        onPreviousMonth = { selectedMonth = selectedMonth.previous() },
+                        onNextMonth = { selectedMonth = selectedMonth.next() },
+                        onAddFaultClick = { showFaultDialog = true },
+                        onAddExpenseClick = { showExpenseDialog = true },
+                        onUpdateFaultStatus = { id, status ->
+                            db.updateFaultStatus(id, status)
+                            refresh()
+                            notify("تم تحديث حالة العطل إلى: ${status.labelAr}")
+                        },
+                        onDeleteFault = { id -> db.deleteFault(id); refresh(); notify("تم حذف العطل") },
+                        onDeleteExpense = { id -> db.deleteExpense(id); refresh(); notify("تم حذف المصروف") }
+                    )
+
+                    AmpiriRoute.REPORTS -> ReportsScreen(
+                        settings = settings,
+                        monthKey = selectedMonth,
+                        stats = stats,
+                        summaries = summaries,
+                        onPreviousMonth = { selectedMonth = selectedMonth.previous() },
+                        onNextMonth = { selectedMonth = selectedMonth.next() }
                     )
                 }
             }
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = innerPadding.calculateBottomPadding())
-        ) {
-            when (currentRoute) {
-                AmpiriRoute.HOME -> HomeScreen(
-                    settings = settings,
-                    monthKey = selectedMonth,
-                    stats = stats,
-                    recentPayments = monthPayments,
-                    openFaults = allFaults.filter { it.status != FaultStatus.RESOLVED },
-                    unsyncedCount = unsyncedCount,
-                    onPreviousMonth = { selectedMonth = selectedMonth.previous() },
-                    onNextMonth = { selectedMonth = selectedMonth.next() },
-                    onOpenSettings = { showSettingsDialog = true },
-                    onLockApp = { unlocked = false },
-                    onFilterSubscribers = { status ->
-                        subscriberFilter = status
-                        currentRoute = AmpiriRoute.SUBSCRIBERS
-                    },
-                    onQuickRecordPayment = {
-                        preselectedPaySubId = null
-                        currentRoute = AmpiriRoute.PAYMENT
-                    },
-                    onQuickAddSubscriber = {
-                        editingSubscriber = null
-                        showSubscriberDialog = true
-                    },
-                    onQuickAddExpense = {
-                        faultsInitialTab = 1
-                        currentRoute = AmpiriRoute.FAULTS
-                        showExpenseDialog = true
-                    },
-                    onQuickAddFault = {
-                        faultsInitialTab = 0
-                        currentRoute = AmpiriRoute.FAULTS
-                        showFaultDialog = true
-                    },
-                    onOpenPaymentsTab = {
-                        preselectedPaySubId = null
-                        currentRoute = AmpiriRoute.PAYMENT
-                    },
-                    onOpenFaultsTab = {
-                        faultsInitialTab = 0
-                        currentRoute = AmpiriRoute.FAULTS
-                    }
-                )
-
-                AmpiriRoute.SUBSCRIBERS -> SubscribersScreen(
-                    settings = settings,
-                    monthKey = selectedMonth,
-                    summaries = summaries,
-                    monthPayments = monthPayments,
-                    selectedFilter = subscriberFilter,
-                    onFilterChange = { subscriberFilter = it },
-                    onAddSubscriberClick = {
-                        editingSubscriber = null
-                        showSubscriberDialog = true
-                    },
-                    onEditSubscriber = { sub ->
-                        editingSubscriber = sub
-                        showSubscriberDialog = true
-                    },
-                    onRecordPaymentFor = { sub ->
-                        preselectedPaySubId = sub.id
-                        currentRoute = AmpiriRoute.PAYMENT
-                    }
-                )
-
-                AmpiriRoute.PAYMENT -> PaymentScreen(
-                    settings = settings,
-                    monthKey = selectedMonth,
-                    summaries = summaries,
-                    monthPayments = monthPayments,
-                    preselectedSubscriberId = preselectedPaySubId,
-                    onPreviousMonth = { selectedMonth = selectedMonth.previous() },
-                    onNextMonth = { selectedMonth = selectedMonth.next() },
-                    onSavePayment = { subId, amountPaid, note ->
-                        val sub = subscribers.first { it.id == subId }
-                        val saved = db.addPayment(
-                            PaymentRecord(
-                                subscriberId = sub.id,
-                                subscriberName = sub.name,
-                                subscriberPhone = sub.phone,
-                                monthKey = selectedMonth.storageKey(),
-                                amountPaid = amountPaid,
-                                expectedAmountSnapshot = sub.expectedAmount(settings),
-                                ampsSnapshot = sub.amps,
-                                lineTypeSnapshot = sub.lineType,
-                                unitPriceSnapshot = settings.priceFor(sub.lineType),
-                                note = note
-                            )
-                        )
-                        refresh()
-                        notify("تم حفظ الدفعة وإصدار وصل ${saved.receiptNumber}")
-                        saved
-                    },
-                    onDeletePayment = { id ->
-                        db.deletePayment(id)
-                        refresh()
-                        notify("تم حذف الدفعة")
-                    },
-                    onAddSubscriberClick = {
-                        editingSubscriber = null
-                        showSubscriberDialog = true
-                    }
-                )
-
-                AmpiriRoute.FAULTS -> FaultsExpensesScreen(
-                    settings = settings,
-                    monthKey = selectedMonth,
-                    faults = allFaults,
-                    expenses = monthExpenses,
-                    subscribers = subscribers,
-                    initialTab = faultsInitialTab,
-                    onPreviousMonth = { selectedMonth = selectedMonth.previous() },
-                    onNextMonth = { selectedMonth = selectedMonth.next() },
-                    onAddFaultClick = { showFaultDialog = true },
-                    onAddExpenseClick = { showExpenseDialog = true },
-                    onUpdateFaultStatus = { id, status ->
-                        db.updateFaultStatus(id, status)
-                        refresh()
-                        notify("تم تحديث حالة العطل إلى: ${status.labelAr}")
-                    },
-                    onDeleteFault = { id ->
-                        db.deleteFault(id)
-                        refresh()
-                        notify("تم حذف العطل")
-                    },
-                    onDeleteExpense = { id ->
-                        db.deleteExpense(id)
-                        refresh()
-                        notify("تم حذف المصروف")
-                    }
-                )
-
-                AmpiriRoute.REPORTS -> ReportsScreen(
-                    settings = settings,
-                    monthKey = selectedMonth,
-                    stats = stats,
-                    summaries = summaries,
-                    onPreviousMonth = { selectedMonth = selectedMonth.previous() },
-                    onNextMonth = { selectedMonth = selectedMonth.next() }
-                )
-            }
-        }
-    }
     }
 }

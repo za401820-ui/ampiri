@@ -12,8 +12,11 @@ import iq.ampiri.app.model.FaultRecord
 import iq.ampiri.app.model.FaultStatus
 import iq.ampiri.app.model.Formatters
 import iq.ampiri.app.model.LineType
+import iq.ampiri.app.model.NotificationRecord
+import iq.ampiri.app.model.NotificationType
 import iq.ampiri.app.model.PaymentRecord
 import iq.ampiri.app.model.Subscriber
+import iq.ampiri.app.model.UserRole
 import iq.ampiri.app.model.YearMonthKey
 
 class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
@@ -30,6 +33,18 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 currency_label TEXT NOT NULL DEFAULT 'د.ع',
                 pin_code TEXT NOT NULL DEFAULT '',
                 setup_completed INTEGER NOT NULL DEFAULT 0,
+                user_role TEXT NOT NULL DEFAULT 'owner',
+                supabase_url TEXT NOT NULL DEFAULT '',
+                supabase_anon_key TEXT NOT NULL DEFAULT '',
+                auth_token TEXT NOT NULL DEFAULT '',
+                auth_refresh_token TEXT NOT NULL DEFAULT '',
+                auth_user_id TEXT NOT NULL DEFAULT '',
+                auth_email TEXT NOT NULL DEFAULT '',
+                generator_cloud_id TEXT NOT NULL DEFAULT '',
+                join_code TEXT NOT NULL DEFAULT 'AMP482',
+                last_sync_at INTEGER NOT NULL DEFAULT 0,
+                linked_subscriber_id INTEGER,
+                linked_subscriber_cloud_id TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
@@ -39,6 +54,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             """
             CREATE TABLE subscribers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cloud_id TEXT NOT NULL DEFAULT '',
                 name TEXT NOT NULL,
                 phone TEXT NOT NULL DEFAULT '',
                 amps INTEGER NOT NULL DEFAULT 5,
@@ -59,6 +75,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             """
             CREATE TABLE payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cloud_id TEXT NOT NULL DEFAULT '',
                 subscriber_id INTEGER NOT NULL,
                 subscriber_name TEXT NOT NULL,
                 subscriber_phone TEXT NOT NULL DEFAULT '',
@@ -83,6 +100,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             """
             CREATE TABLE expenses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cloud_id TEXT NOT NULL DEFAULT '',
                 month_key TEXT NOT NULL,
                 category TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -101,6 +119,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             """
             CREATE TABLE faults (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cloud_id TEXT NOT NULL DEFAULT '',
                 subscriber_id INTEGER,
                 subscriber_name TEXT NOT NULL DEFAULT '',
                 subscriber_phone TEXT NOT NULL DEFAULT '',
@@ -116,12 +135,56 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             """.trimIndent()
         )
 
+        createNotificationsTable(db)
         insertDefaultSettings(db)
         seedDemoData(db)
     }
 
+    private fun createNotificationsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cloud_id TEXT NOT NULL DEFAULT '',
+                target_subscriber_id INTEGER,
+                target_subscriber_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                type TEXT NOT NULL DEFAULT 'general',
+                scheduled_at INTEGER,
+                created_at INTEGER NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                synced INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Version 1 initial schema; preserve future migration hooks here.
+        if (oldVersion < 2) {
+            val settingsCols = listOf(
+                "user_role TEXT NOT NULL DEFAULT 'owner'",
+                "supabase_url TEXT NOT NULL DEFAULT ''",
+                "supabase_anon_key TEXT NOT NULL DEFAULT ''",
+                "auth_token TEXT NOT NULL DEFAULT ''",
+                "auth_refresh_token TEXT NOT NULL DEFAULT ''",
+                "auth_user_id TEXT NOT NULL DEFAULT ''",
+                "auth_email TEXT NOT NULL DEFAULT ''",
+                "generator_cloud_id TEXT NOT NULL DEFAULT ''",
+                "join_code TEXT NOT NULL DEFAULT 'AMP482'",
+                "last_sync_at INTEGER NOT NULL DEFAULT 0",
+                "linked_subscriber_id INTEGER",
+                "linked_subscriber_cloud_id TEXT NOT NULL DEFAULT ''"
+            )
+            settingsCols.forEach { def ->
+                try { db.execSQL("ALTER TABLE settings ADD COLUMN $def") } catch (_: Exception) {}
+            }
+            listOf("subscribers", "payments", "expenses", "faults").forEach { table ->
+                try { db.execSQL("ALTER TABLE $table ADD COLUMN cloud_id TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
+            }
+            createNotificationsTable(db)
+            seedDemoNotifications(db)
+        }
     }
 
     private fun insertDefaultSettings(db: SQLiteDatabase) {
@@ -134,15 +197,25 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("currency_label", "د.ع")
             put("pin_code", "")
             put("setup_completed", 0)
+            put("user_role", UserRole.OWNER.code)
+            put("join_code", generateLocalJoinCode())
             put("updated_at", System.currentTimeMillis())
         }
         db.insertWithOnConflict("settings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun generateLocalJoinCode(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        return buildString {
+            repeat(6) { append(chars.random()) }
+        }
     }
 
     fun getSettings(): AppSettings {
         val db = readableDatabase
         db.rawQuery("SELECT * FROM settings WHERE id = 1", null).use { c ->
             if (c.moveToFirst()) {
+                val linkedSubIdx = c.getColumnIndex("linked_subscriber_id")
                 return AppSettings(
                     generatorName = c.getString(c.getColumnIndexOrThrow("generator_name")),
                     ownerPhone = c.getString(c.getColumnIndexOrThrow("owner_phone")),
@@ -150,7 +223,19 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                     goldPricePerAmp = c.getLong(c.getColumnIndexOrThrow("gold_price")),
                     currencyLabel = c.getString(c.getColumnIndexOrThrow("currency_label")),
                     pinCode = c.getString(c.getColumnIndexOrThrow("pin_code")),
-                    setupCompleted = c.getInt(c.getColumnIndexOrThrow("setup_completed")) == 1
+                    setupCompleted = c.getInt(c.getColumnIndexOrThrow("setup_completed")) == 1,
+                    userRole = UserRole.fromCode(c.getStringOrDefault("user_role", "owner")),
+                    supabaseUrl = c.getStringOrDefault("supabase_url", ""),
+                    supabaseAnonKey = c.getStringOrDefault("supabase_anon_key", ""),
+                    authToken = c.getStringOrDefault("auth_token", ""),
+                    authRefreshToken = c.getStringOrDefault("auth_refresh_token", ""),
+                    authUserId = c.getStringOrDefault("auth_user_id", ""),
+                    authEmail = c.getStringOrDefault("auth_email", ""),
+                    generatorCloudId = c.getStringOrDefault("generator_cloud_id", ""),
+                    joinCode = c.getStringOrDefault("join_code", "AMP482").ifBlank { "AMP482" },
+                    lastSyncAt = c.getLongOrDefault("last_sync_at", 0L),
+                    linkedSubscriberId = if (linkedSubIdx >= 0 && !c.isNull(linkedSubIdx)) c.getLong(linkedSubIdx) else null,
+                    linkedSubscriberCloudId = c.getStringOrDefault("linked_subscriber_cloud_id", "")
                 )
             }
         }
@@ -167,6 +252,18 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("currency_label", settings.currencyLabel.trim().ifEmpty { "د.ع" })
             put("pin_code", settings.pinCode.trim())
             put("setup_completed", if (settings.setupCompleted) 1 else 0)
+            put("user_role", settings.userRole.code)
+            put("supabase_url", settings.supabaseUrl.trim().trimEnd('/'))
+            put("supabase_anon_key", settings.supabaseAnonKey.trim())
+            put("auth_token", settings.authToken)
+            put("auth_refresh_token", settings.authRefreshToken)
+            put("auth_user_id", settings.authUserId)
+            put("auth_email", settings.authEmail.trim())
+            put("generator_cloud_id", settings.generatorCloudId)
+            put("join_code", settings.joinCode.trim().uppercase().ifBlank { generateLocalJoinCode() })
+            put("last_sync_at", settings.lastSyncAt)
+            if (settings.linkedSubscriberId != null) put("linked_subscriber_id", settings.linkedSubscriberId) else putNull("linked_subscriber_id")
+            put("linked_subscriber_cloud_id", settings.linkedSubscriberCloudId)
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.insertWithOnConflict("settings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
@@ -198,6 +295,41 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             }
         }
         return list
+    }
+
+    fun getAllSubscribersIncludingInactive(): List<Subscriber> {
+        val list = mutableListOf<Subscriber>()
+        readableDatabase.rawQuery("SELECT * FROM subscribers ORDER BY id ASC", null).use { c ->
+            while (c.moveToNext()) {
+                val customIdx = c.getColumnIndexOrThrow("custom_monthly_amount")
+                list.add(
+                    Subscriber(
+                        id = c.getLong(c.getColumnIndexOrThrow("id")),
+                        name = c.getString(c.getColumnIndexOrThrow("name")),
+                        phone = c.getString(c.getColumnIndexOrThrow("phone")),
+                        amps = c.getInt(c.getColumnIndexOrThrow("amps")),
+                        lineType = LineType.fromCode(c.getString(c.getColumnIndexOrThrow("line_type"))),
+                        breakerNumber = c.getString(c.getColumnIndexOrThrow("breaker_number")),
+                        address = c.getString(c.getColumnIndexOrThrow("address")),
+                        notes = c.getString(c.getColumnIndexOrThrow("notes")),
+                        customMonthlyAmount = if (c.isNull(customIdx)) null else c.getLong(customIdx),
+                        isActive = c.getInt(c.getColumnIndexOrThrow("is_active")) == 1,
+                        createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"))
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun findSubscriberByPhone(rawPhone: String): Subscriber? {
+        val clean = rawPhone.filter { it.isDigit() }
+        if (clean.length < 7) return null
+        val tail = clean.takeLast(9)
+        return getAllSubscribers().firstOrNull { sub ->
+            val subClean = sub.phone.filter { it.isDigit() }
+            subClean.isNotEmpty() && subClean.takeLast(9) == tail
+        }
     }
 
     fun upsertSubscriber(subscriber: Subscriber): Long {
@@ -243,9 +375,15 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             "SELECT * FROM payments WHERE month_key = ? ORDER BY paid_at DESC, id DESC",
             arrayOf(monthKey)
         ).use { c ->
-            while (c.moveToNext()) {
-                list.add(c.toPaymentRecord())
-            }
+            while (c.moveToNext()) list.add(c.toPaymentRecord())
+        }
+        return list
+    }
+
+    fun getAllPayments(): List<PaymentRecord> {
+        val list = mutableListOf<PaymentRecord>()
+        readableDatabase.rawQuery("SELECT * FROM payments ORDER BY paid_at DESC, id DESC", null).use { c ->
+            while (c.moveToNext()) list.add(c.toPaymentRecord())
         }
         return list
     }
@@ -256,9 +394,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             "SELECT * FROM payments WHERE subscriber_id = ? ORDER BY paid_at DESC, id DESC",
             arrayOf(subscriberId.toString())
         ).use { c ->
-            while (c.moveToNext()) {
-                list.add(c.toPaymentRecord())
-            }
+            while (c.moveToNext()) list.add(c.toPaymentRecord())
         }
         return list
     }
@@ -284,9 +420,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         }
         val id = db.insert("payments", null, values)
         val receiptNo = Formatters.buildReceiptNumber(id, record.monthKey)
-        val updateValues = ContentValues().apply {
-            put("receipt_number", receiptNo)
-        }
+        val updateValues = ContentValues().apply { put("receipt_number", receiptNo) }
         db.update("payments", updateValues, "id = ?", arrayOf(id.toString()))
         return record.copy(id = id, receiptNumber = receiptNo)
     }
@@ -301,22 +435,15 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             "SELECT * FROM expenses WHERE month_key = ? ORDER BY expense_at DESC, id DESC",
             arrayOf(monthKey)
         ).use { c ->
-            while (c.moveToNext()) {
-                val litersIdx = c.getColumnIndexOrThrow("liters")
-                list.add(
-                    ExpenseRecord(
-                        id = c.getLong(c.getColumnIndexOrThrow("id")),
-                        monthKey = c.getString(c.getColumnIndexOrThrow("month_key")),
-                        category = ExpenseCategory.fromCode(c.getString(c.getColumnIndexOrThrow("category"))),
-                        title = c.getString(c.getColumnIndexOrThrow("title")),
-                        amount = c.getLong(c.getColumnIndexOrThrow("amount")),
-                        liters = if (c.isNull(litersIdx)) null else c.getDouble(litersIdx),
-                        expenseAt = c.getLong(c.getColumnIndexOrThrow("expense_at")),
-                        note = c.getString(c.getColumnIndexOrThrow("note")),
-                        synced = c.getInt(c.getColumnIndexOrThrow("synced")) == 1
-                    )
-                )
-            }
+            while (c.moveToNext()) list.add(c.toExpenseRecord())
+        }
+        return list
+    }
+
+    fun getAllExpenses(): List<ExpenseRecord> {
+        val list = mutableListOf<ExpenseRecord>()
+        readableDatabase.rawQuery("SELECT * FROM expenses ORDER BY expense_at DESC, id DESC", null).use { c ->
+            while (c.moveToNext()) list.add(c.toExpenseRecord())
         }
         return list
     }
@@ -327,11 +454,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("category", expense.category.code)
             put("title", expense.title.trim())
             put("amount", expense.amount)
-            if (expense.liters != null && expense.liters > 0.0) {
-                put("liters", expense.liters)
-            } else {
-                putNull("liters")
-            }
+            if (expense.liters != null && expense.liters > 0.0) put("liters", expense.liters) else putNull("liters")
             put("expense_at", expense.expenseAt)
             put("note", expense.note.trim())
             put("updated_at", System.currentTimeMillis())
@@ -350,36 +473,25 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             "SELECT * FROM faults ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, reported_at DESC, id DESC",
             null
         ).use { c ->
-            while (c.moveToNext()) {
-                val subIdIdx = c.getColumnIndexOrThrow("subscriber_id")
-                val resolvedIdx = c.getColumnIndexOrThrow("resolved_at")
-                list.add(
-                    FaultRecord(
-                        id = c.getLong(c.getColumnIndexOrThrow("id")),
-                        subscriberId = if (c.isNull(subIdIdx)) null else c.getLong(subIdIdx),
-                        subscriberName = c.getString(c.getColumnIndexOrThrow("subscriber_name")),
-                        subscriberPhone = c.getString(c.getColumnIndexOrThrow("subscriber_phone")),
-                        title = c.getString(c.getColumnIndexOrThrow("title")),
-                        description = c.getString(c.getColumnIndexOrThrow("description")),
-                        priority = FaultPriority.fromCode(c.getString(c.getColumnIndexOrThrow("priority"))),
-                        status = FaultStatus.fromCode(c.getString(c.getColumnIndexOrThrow("status"))),
-                        reportedAt = c.getLong(c.getColumnIndexOrThrow("reported_at")),
-                        resolvedAt = if (c.isNull(resolvedIdx)) null else c.getLong(resolvedIdx),
-                        synced = c.getInt(c.getColumnIndexOrThrow("synced")) == 1
-                    )
-                )
-            }
+            while (c.moveToNext()) list.add(c.toFaultRecord())
+        }
+        return list
+    }
+
+    fun getFaultsForSubscriber(subscriberId: Long): List<FaultRecord> {
+        val list = mutableListOf<FaultRecord>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM faults WHERE subscriber_id = ? ORDER BY reported_at DESC, id DESC",
+            arrayOf(subscriberId.toString())
+        ).use { c ->
+            while (c.moveToNext()) list.add(c.toFaultRecord())
         }
         return list
     }
 
     fun addFault(fault: FaultRecord): Long {
         val values = ContentValues().apply {
-            if (fault.subscriberId != null && fault.subscriberId > 0L) {
-                put("subscriber_id", fault.subscriberId)
-            } else {
-                putNull("subscriber_id")
-            }
+            if (fault.subscriberId != null && fault.subscriberId > 0L) put("subscriber_id", fault.subscriberId) else putNull("subscriber_id")
             put("subscriber_name", fault.subscriberName.trim())
             put("subscriber_phone", fault.subscriberPhone.trim())
             put("title", fault.title.trim())
@@ -409,15 +521,105 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         writableDatabase.delete("faults", "id = ?", arrayOf(id.toString()))
     }
 
+    fun getAllNotifications(): List<NotificationRecord> {
+        val list = mutableListOf<NotificationRecord>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM notifications ORDER BY created_at DESC, id DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val targetIdIdx = c.getColumnIndexOrThrow("target_subscriber_id")
+                val schedIdx = c.getColumnIndexOrThrow("scheduled_at")
+                list.add(
+                    NotificationRecord(
+                        id = c.getLong(c.getColumnIndexOrThrow("id")),
+                        cloudId = c.getStringOrDefault("cloud_id", ""),
+                        targetSubscriberId = if (c.isNull(targetIdIdx)) null else c.getLong(targetIdIdx),
+                        targetSubscriberName = c.getStringOrDefault("target_subscriber_name", ""),
+                        title = c.getString(c.getColumnIndexOrThrow("title")),
+                        body = c.getStringOrDefault("body", ""),
+                        type = NotificationType.fromCode(c.getStringOrDefault("type", "general")),
+                        scheduledAt = if (c.isNull(schedIdx)) null else c.getLong(schedIdx),
+                        createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+                        isRead = c.getInt(c.getColumnIndexOrThrow("is_read")) == 1,
+                        synced = c.getInt(c.getColumnIndexOrThrow("synced")) == 1
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun getNotificationsForSubscriber(subscriberId: Long): List<NotificationRecord> =
+        getAllNotifications().filter { it.targetSubscriberId == null || it.targetSubscriberId == subscriberId }
+
+    fun addNotification(notification: NotificationRecord): Long {
+        val values = ContentValues().apply {
+            put("cloud_id", notification.cloudId)
+            if (notification.targetSubscriberId != null) put("target_subscriber_id", notification.targetSubscriberId) else putNull("target_subscriber_id")
+            put("target_subscriber_name", notification.targetSubscriberName.trim())
+            put("title", notification.title.trim())
+            put("body", notification.body.trim())
+            put("type", notification.type.code)
+            if (notification.scheduledAt != null) put("scheduled_at", notification.scheduledAt) else putNull("scheduled_at")
+            put("created_at", notification.createdAt)
+            put("is_read", if (notification.isRead) 1 else 0)
+            put("synced", if (notification.synced) 1 else 0)
+        }
+        return writableDatabase.insert("notifications", null, values)
+    }
+
+    fun markAllNotificationsRead() {
+        val values = ContentValues().apply { put("is_read", 1) }
+        writableDatabase.update("notifications", values, "is_read = 0", null)
+    }
+
+    fun deleteNotification(id: Long) {
+        writableDatabase.delete("notifications", "id = ?", arrayOf(id.toString()))
+    }
+
     fun getUnsyncedCount(): Int {
         val db = readableDatabase
         var total = 0
-        listOf("subscribers", "payments", "expenses", "faults").forEach { table ->
+        listOf("subscribers", "payments", "expenses", "faults", "notifications").forEach { table ->
             db.rawQuery("SELECT COUNT(*) FROM $table WHERE synced = 0", null).use { c ->
                 if (c.moveToFirst()) total += c.getInt(0)
             }
         }
         return total
+    }
+
+    fun markTableSynced(table: String, ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        val values = ContentValues().apply { put("synced", 1) }
+        ids.forEach { id ->
+            db.update(table, values, "id = ?", arrayOf(id.toString()))
+        }
+    }
+
+    fun upsertSubscriberFromCloud(sub: Subscriber) {
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put("name", sub.name)
+            put("phone", sub.phone)
+            put("amps", sub.amps)
+            put("line_type", sub.lineType.code)
+            put("breaker_number", sub.breakerNumber)
+            put("address", sub.address)
+            put("notes", sub.notes)
+            if (sub.customMonthlyAmount != null) put("custom_monthly_amount", sub.customMonthlyAmount) else putNull("custom_monthly_amount")
+            put("is_active", if (sub.isActive) 1 else 0)
+            put("updated_at", System.currentTimeMillis())
+            put("synced", 1)
+        }
+        val exists = db.rawQuery("SELECT id FROM subscribers WHERE id = ?", arrayOf(sub.id.toString())).use { it.moveToFirst() }
+        if (exists) {
+            db.update("subscribers", values, "id = ?", arrayOf(sub.id.toString()))
+        } else {
+            values.put("created_at", sub.createdAt)
+            db.insert("subscribers", null, values)
+        }
     }
 
     fun clearAllBusinessData() {
@@ -427,6 +629,7 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             db.delete("payments", null, null)
             db.delete("expenses", null, null)
             db.delete("faults", null, null)
+            db.delete("notifications", null, null)
             db.delete("subscribers", null, null)
             db.setTransactionSuccessful()
         } finally {
@@ -441,12 +644,45 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             db.delete("payments", null, null)
             db.delete("expenses", null, null)
             db.delete("faults", null, null)
+            db.delete("notifications", null, null)
             db.delete("subscribers", null, null)
             seedDemoData(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    private fun seedDemoNotifications(db: SQLiteDatabase) {
+        val now = System.currentTimeMillis()
+        val hour = 3_600_000L
+        val n1 = ContentValues().apply {
+            put("cloud_id", "")
+            putNull("target_subscriber_id")
+            put("target_subscriber_name", "جميع المشتركين")
+            put("title", "صيانة دورية للمولدة غداً")
+            put("body", "سيتم إطفاء المولدة من الساعة 9:00 صباحاً حتى 10:30 صباحاً لتبديل الدهن والفلاتر. شكراً لتعاونكم.")
+            put("type", NotificationType.MAINTENANCE.code)
+            put("scheduled_at", now + 18 * hour)
+            put("created_at", now - 2 * hour)
+            put("is_read", 0)
+            put("synced", 0)
+        }
+        db.insert("notifications", null, n1)
+
+        val n2 = ContentValues().apply {
+            put("cloud_id", "")
+            putNull("target_subscriber_id")
+            put("target_subscriber_name", "جميع المشتركين")
+            put("title", "موعد جباية اشتراك الشهر الجديد")
+            put("body", "يرجى تسديد الاشتراك قبل يوم 5 من الشهر، أو التواصل عبر الواتساب لاستلام الوصل الإلكتروني.")
+            put("type", NotificationType.PAYMENT_REMINDER.code)
+            putNull("scheduled_at")
+            put("created_at", now - 26 * hour)
+            put("is_read", 1)
+            put("synced", 0)
+        }
+        db.insert("notifications", null, n2)
     }
 
     private fun seedDemoData(db: SQLiteDatabase) {
@@ -534,7 +770,6 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             }
         }
 
-        // Network fault example
         val f2 = ContentValues().apply {
             putNull("subscriber_id")
             put("subscriber_name", "الخط الرئيسي")
@@ -549,7 +784,6 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         }
         db.insert("faults", null, f2)
 
-        // Expenses examples
         val exp1 = ContentValues().apply {
             put("month_key", monthKey)
             put("category", ExpenseCategory.DIESEL.code)
@@ -575,6 +809,18 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("synced", 0)
         }
         db.insert("expenses", null, exp2)
+
+        seedDemoNotifications(db)
+    }
+
+    private fun android.database.Cursor.getStringOrDefault(col: String, default: String): String {
+        val idx = getColumnIndex(col)
+        return if (idx >= 0 && !isNull(idx)) getString(idx) else default
+    }
+
+    private fun android.database.Cursor.getLongOrDefault(col: String, default: Long): Long {
+        val idx = getColumnIndex(col)
+        return if (idx >= 0 && !isNull(idx)) getLong(idx) else default
     }
 
     private fun android.database.Cursor.toPaymentRecord(): PaymentRecord =
@@ -595,8 +841,41 @@ class AmpiriDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             synced = getInt(getColumnIndexOrThrow("synced")) == 1
         )
 
+    private fun android.database.Cursor.toExpenseRecord(): ExpenseRecord {
+        val litersIdx = getColumnIndexOrThrow("liters")
+        return ExpenseRecord(
+            id = getLong(getColumnIndexOrThrow("id")),
+            monthKey = getString(getColumnIndexOrThrow("month_key")),
+            category = ExpenseCategory.fromCode(getString(getColumnIndexOrThrow("category"))),
+            title = getString(getColumnIndexOrThrow("title")),
+            amount = getLong(getColumnIndexOrThrow("amount")),
+            liters = if (isNull(litersIdx)) null else getDouble(litersIdx),
+            expenseAt = getLong(getColumnIndexOrThrow("expense_at")),
+            note = getString(getColumnIndexOrThrow("note")),
+            synced = getInt(getColumnIndexOrThrow("synced")) == 1
+        )
+    }
+
+    private fun android.database.Cursor.toFaultRecord(): FaultRecord {
+        val subIdIdx = getColumnIndexOrThrow("subscriber_id")
+        val resolvedIdx = getColumnIndexOrThrow("resolved_at")
+        return FaultRecord(
+            id = getLong(getColumnIndexOrThrow("id")),
+            subscriberId = if (isNull(subIdIdx)) null else getLong(subIdIdx),
+            subscriberName = getString(getColumnIndexOrThrow("subscriber_name")),
+            subscriberPhone = getString(getColumnIndexOrThrow("subscriber_phone")),
+            title = getString(getColumnIndexOrThrow("title")),
+            description = getString(getColumnIndexOrThrow("description")),
+            priority = FaultPriority.fromCode(getString(getColumnIndexOrThrow("priority"))),
+            status = FaultStatus.fromCode(getString(getColumnIndexOrThrow("status"))),
+            reportedAt = getLong(getColumnIndexOrThrow("reported_at")),
+            resolvedAt = if (isNull(resolvedIdx)) null else getLong(resolvedIdx),
+            synced = getInt(getColumnIndexOrThrow("synced")) == 1
+        )
+    }
+
     companion object {
         private const val DB_NAME = "ampiri_local.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }
